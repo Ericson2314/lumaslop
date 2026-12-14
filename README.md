@@ -94,15 +94,24 @@ To restore them: `lumatone-colors.py restore preset1-original-colors.json`, then
 ## Firmware (RP2040)
 
 The Pico's USB port runs as host (via `cotton-usb-host`) with a hub; plug both
-instruments into the hub. The Yamaha is recognised by vendor ID `0499`; any other
-USB MIDI device is taken as the Lumatone. MIDI goes through the same core filter
-as the desktop runner.
+instruments into the hub. Tested working: Lumatone → hub → Pico → Yamaha.
 
-LED: slow blink = waiting for devices, fast blink = one connected, solid = bridging.
+The Lumatone (`1d6b:0104`) and Yamaha (`0499:1718`) are configured from a table
+of their known MIDI layouts (`KNOWN` in `firmware/src/main.rs`), without reading
+their 300-odd-byte configuration descriptors: multi-packet control transfers can
+stall on the RP2040 host when the device NAKs mid-transfer. Other MIDI devices
+still go through the descriptor read, best effort.
+
+LED: solid = bridging. A burst of fast blinks = one device set up. Otherwise a
+code, N short blinks then a pause, for the last thing seen: 1 nothing, 2 hub,
+3 device connected, 4 enumeration error, 5 setup failed, 6 not MIDI, 7 timed
+out reading descriptors, 8 timed out configuring. A panic flashes three long
+pulses twice, then the Pico resets itself.
 
 `cotton-usb-host` comes from a branch on a fork (via `[patch.crates-io]`): 0.3.0
-with configuration descriptors up to 1024 bytes, since the Lumatone's is over 256.
-(Not a submodule: this repo is SHA-256 and git can't yet mix in SHA-1 submodules.)
+plus a larger configuration-descriptor buffer, a fix for a buffer-status race
+that hung multi-packet transfers, and `configure_with_endpoints`. (Not a
+submodule: this repo is SHA-256 and git can't yet mix in SHA-1 submodules.)
 
 ```
 cd firmware
@@ -112,6 +121,11 @@ elf2uf2-rs target/thumbv6m-none-eabi/release/lumatone-bridge target/lumatone-bri
 
 Hold BOOTSEL while plugging in the Pico, then copy the `.uf2` to the `RPI-RP2` drive.
 With a second Pico running `debugprobe`, `cargo run --release` flashes over SWD and shows `defmt` logs.
+The probe here runs debugprobe built with SWCLK on GP6 and SWDIO on GP5 (branch `swd-gp6-gp5`
+in `~/src/debugprobe`). Its RTT channel blocks when full while a host is attached, so if the SWD
+link drops mid-session the firmware can freeze inside a log call; power-cycle, or use
+`probe-rs download` + `probe-rs reset` instead of `run`. Set `DEFMT_LOG=info,cotton_usb_host=trace`
+for cotton's per-packet trace.
 
 `-Tlink-rp.x` in `.cargo/config.toml` is essential: it places embassy-rp's boot2 at
 the start of flash. Without it the boot ROM falls back to BOOTSEL and nothing runs.

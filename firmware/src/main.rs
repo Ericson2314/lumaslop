@@ -10,6 +10,8 @@
 //!   4 enumeration error 5 device setup failed 6 device isn't MIDI
 //!   7 timed out reading the configuration descriptor
 //!   8 timed out configuring (SET_CONFIGURATION, or re-reading descriptors)
+//! With one device set up, a burst of fast blinks precedes the code.
+//! A panic shows as three long flashes, twice, then the Pico resets itself.
 
 #![no_std]
 #![no_main]
@@ -19,7 +21,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use cotton_usb_host::host::rp2040::{Rp2040HostController, UsbShared, UsbStatics};
 use cotton_usb_host::host_controller::{TransferType, UsbError};
-use cotton_usb_host::usb_bus::{BulkIn, BulkOut, DeviceEvent, HubState, UnconfiguredDevice, UsbBus};
+use cotton_usb_host::usb_bus::{BulkIn, BulkOut, DeviceEvent, DeviceInfo, HubState, UnconfiguredDevice, UsbBus};
 use cotton_usb_host::wire::{ConfigurationDescriptor, DescriptorVisitor, EndpointDescriptor, InterfaceDescriptor};
 use defmt::{info, warn};
 use embassy_executor::Spawner;
@@ -28,7 +30,7 @@ use embassy_rp::gpio::{Level, Output};
 use embassy_time::{Duration, Timer, with_timeout};
 use futures::StreamExt;
 use lumatone_bridge_core::{BridgeError, MidiIn, MidiOut, descriptor, filter::Filter};
-use {defmt_rtt as _, panic_probe as _};
+use defmt_rtt as _;
 
 const YAMAHA_VID: u16 = 0x0499;
 
@@ -80,11 +82,15 @@ async fn led_task(mut led: Output<'static>) {
                 led.set_high();
                 Timer::after_millis(50).await;
             }
-            HALF => {
-                led.toggle();
-                Timer::after_millis(100).await;
-            }
-            _ => {
+            mode => {
+                if mode == HALF {
+                    for _ in 0..6 {
+                        led.toggle();
+                        Timer::after_millis(60).await;
+                    }
+                    led.set_low();
+                    Timer::after_millis(800).await;
+                }
                 for _ in 0..LAST_SEEN.load(Ordering::Relaxed) {
                     led.set_high();
                     Timer::after_millis(200).await;
@@ -201,7 +207,7 @@ async fn handle(bus: &Bus, devices: &mut Devices, filter: &mut Filter, event: De
         DeviceEvent::Connect(device, info) => {
             info!("connect: {:04x}:{:04x} at {}", info.vid, info.pid, device.address());
             seen(SEEN_DEVICE);
-            if let Err(e) = connect(bus, devices, device, info.vid).await {
+            if let Err(e) = connect(bus, devices, device, info).await {
                 warn!("setup failed: {}", e);
                 seen(SEEN_SETUP_FAILED);
             }
@@ -241,27 +247,71 @@ async fn handle(bus: &Bus, devices: &mut Devices, filter: &mut Filter, event: De
     devices.update_led();
 }
 
-async fn connect(bus: &Bus, devices: &mut Devices, device: UnconfiguredDevice, vid: u16) -> Result<(), UsbError> {
-    let mut raw = RawConfig { buf: [0; 1024], len: 0 };
-    let Ok(result) = with_timeout(SETUP_TIMEOUT, bus.get_configuration(&device, &mut raw)).await else {
-        warn!("timed out reading configuration descriptor");
-        seen(SEEN_TIMEOUT_DESCRIPTORS);
-        return Ok(());
-    };
-    result?;
-    let Some(midi) = descriptor::find_midi(&raw.buf[..raw.len]) else {
-        info!("not a MIDI device; ignoring");
-        seen(SEEN_NOT_MIDI);
-        return Ok(());
-    };
-    let is_yamaha = vid == YAMAHA_VID;
+/// MIDI layout of devices we know, as found by the desktop runner. These are
+/// configured without reading their configuration descriptors: those are
+/// 300+ bytes, and multi-packet control transfers are unreliable on the
+/// RP2040 host (they can stall when the device NAKs mid-transfer).
+struct Known {
+    vid: u16,
+    pid: u16,
+    configuration: u8,
+    midi: descriptor::MidiEndpoints,
+}
+
+const KNOWN: [Known; 2] = [
+    Known {
+        vid: 0x1d6b,
+        pid: 0x0104,
+        configuration: 1,
+        midi: descriptor::MidiEndpoints { interface: 7, alt_setting: 0, ep_in: Some(0x87), ep_out: Some(0x04) },
+    },
+    Known {
+        vid: YAMAHA_VID,
+        pid: 0x1718,
+        configuration: 1,
+        midi: descriptor::MidiEndpoints { interface: 3, alt_setting: 0, ep_in: Some(0x82), ep_out: Some(0x03) },
+    },
+];
+
+/// Endpoint-number bitmap, as cotton's `UsbDevice` keeps them.
+fn endpoint_bit(ep: Option<u8>) -> u16 {
+    ep.map_or(0, |ep| 1 << (ep & 0x0F))
+}
+
+async fn connect(bus: &Bus, devices: &mut Devices, device: UnconfiguredDevice, info: DeviceInfo) -> Result<(), UsbError> {
+    let is_yamaha = info.vid == YAMAHA_VID;
     if (is_yamaha && devices.yamaha.is_some()) || (!is_yamaha && devices.lumatone.is_some()) {
         info!("already have one of these; ignoring");
         return Ok(());
     }
     let address = device.address();
-    let configuration = raw.buf[5];
-    let Ok(result) = with_timeout(SETUP_TIMEOUT, bus.configure(device, configuration)).await else {
+    let known = KNOWN.iter().find(|k| k.vid == info.vid && k.pid == info.pid);
+    let (midi, configured) = if let Some(k) = known {
+        info!("known device; configuring without reading descriptors");
+        let configuring = bus.configure_with_endpoints(
+            device,
+            k.configuration,
+            endpoint_bit(k.midi.ep_in),
+            endpoint_bit(k.midi.ep_out),
+        );
+        (k.midi, with_timeout(SETUP_TIMEOUT, configuring).await)
+    } else {
+        let mut raw = RawConfig { buf: [0; 1024], len: 0 };
+        let Ok(result) = with_timeout(SETUP_TIMEOUT, bus.get_configuration(&device, &mut raw)).await else {
+            warn!("timed out reading configuration descriptor");
+            seen(SEEN_TIMEOUT_DESCRIPTORS);
+            return Ok(());
+        };
+        result?;
+        let Some(midi) = descriptor::find_midi(&raw.buf[..raw.len]) else {
+            info!("not a MIDI device; ignoring");
+            seen(SEEN_NOT_MIDI);
+            return Ok(());
+        };
+        let configuration = raw.buf[5];
+        (midi, with_timeout(SETUP_TIMEOUT, bus.configure(device, configuration)).await)
+    };
+    let Ok(result) = configured else {
         warn!("timed out configuring");
         seen(SEEN_TIMEOUT_CONFIGURE);
         return Ok(());
@@ -329,4 +379,27 @@ async fn main(spawner: Spawner) {
             None => Timer::after_millis(100).await,
         }
     }
+}
+
+/// Log the panic, flash three long pulses twice, then reset and start over.
+/// Without a debugger attached, halting (as `panic-probe` does) would just
+/// freeze the LED until someone power-cycles the board.
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    defmt::error!("panic: {}", defmt::Display2Format(info));
+    cortex_m::interrupt::disable();
+    // Drive GPIO25 directly; the LED task can't run any more.
+    let sio = unsafe { &*rp2040_pac::SIO::ptr() };
+    let led = 1 << 25;
+    sio.gpio_oe_set().write(|w| unsafe { w.bits(led) });
+    for _ in 0..2 {
+        for _ in 0..3 {
+            sio.gpio_out_set().write(|w| unsafe { w.bits(led) });
+            cortex_m::asm::delay(60_000_000); // ~0.5 s at 125 MHz
+            sio.gpio_out_clr().write(|w| unsafe { w.bits(led) });
+            cortex_m::asm::delay(30_000_000);
+        }
+        cortex_m::asm::delay(150_000_000);
+    }
+    cortex_m::peripheral::SCB::sys_reset()
 }
