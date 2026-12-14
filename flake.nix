@@ -28,6 +28,9 @@
           pkgs.elf2uf2-rs
           # Flashing and RTT logs through the debugprobe Pico.
           pkgs.probe-rs-tools
+          # midir's ALSA backend, for the host runner's unprivileged mode.
+          pkgs.pkg-config
+          pkgs.alsa-lib
           # For the Python scripts.
           (pkgs.python3.withPackages (p: [ p.python-rtmidi ]))
         ];

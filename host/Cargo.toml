@@ -7,3 +7,5 @@ edition = "2024"
 lumatone-bridge-core = { path = "../core" }
 nusb = "0.2.9"
 futures-lite = "2.7.0"
+midir = "0.11.2"
+async-channel = "2.5.0"

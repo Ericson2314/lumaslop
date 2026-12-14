@@ -1,9 +1,15 @@
-//! Desktop runner: the bridge core driving the real Lumatone and Yamaha
-//! through `nusb`, standing in for the RP2040's USB host controller.
+//! Desktop runner for the bridge core, in one of two modes:
 //!
-//! Usage:
-//!   lumatone-bridge-host            run the bridge
-//!   lumatone-bridge-host reattach   give the devices back to the kernel (ALSA)
+//!   lumatone-bridge-host [alsa]     unprivileged, through the kernel's MIDI
+//!                                   driver (ALSA), like `lumatone-filter.py`
+//!   lumatone-bridge-host usb        raw USB via `nusb`, standing in for the
+//!                                   RP2040's USB host controller; detaches
+//!                                   the kernel driver and needs device access
+//!   lumatone-bridge-host reattach   give the devices back to the kernel
+//!
+//! Set `LOG_MIDI` to print the packets going through.
+
+mod alsa;
 
 use futures_lite::future::block_on;
 use lumatone_bridge_core::{MidiIn, MidiOut, descriptor, filter::Filter};
@@ -13,8 +19,8 @@ use nusb::{
 };
 use std::{env, process::exit};
 
-const LUMATONE: &str = "Lumatone";
-const YAMAHA: &str = "Digital Piano";
+pub(crate) const LUMATONE: &str = "Lumatone";
+pub(crate) const YAMAHA: &str = "Digital Piano";
 
 struct Opened {
     interface: Interface,
@@ -54,19 +60,20 @@ fn open(name: &str) -> Opened {
     Opened { interface, midi }
 }
 
+/// Give a device back to the kernel. Re-attaching just the MIDI interface
+/// isn't enough: `snd-usb-audio` owns MIDI through the audio control
+/// interface, and drops the whole card when MIDI is detached. A USB reset
+/// makes the kernel re-enumerate and re-probe everything.
 fn reattach(name: &str) {
     let device = find(name).open().wait().expect("open device");
-    let config = device.active_configuration().expect("active configuration");
-    if let Some(midi) = descriptor::find_midi(config.as_bytes()) {
-        match device.attach_kernel_driver(midi.interface) {
-            Ok(()) => eprintln!("{name}: reattached"),
-            Err(e) => eprintln!("{name}: {e}"),
-        }
+    match device.reset().wait() {
+        Ok(()) => eprintln!("{name}: reset; kernel drivers will re-probe"),
+        Err(e) => eprintln!("{name}: reset: {e}"),
     }
 }
 
 /// Print raw packets to stderr when `LOG_MIDI` is set.
-fn log(dir: &str, data: &[u8]) {
+pub(crate) fn log(dir: &str, data: &[u8]) {
     if env::var_os("LOG_MIDI").is_some() {
         for p in data.chunks_exact(4) {
             eprintln!("{dir} {:02x?}", p);
@@ -109,12 +116,27 @@ impl MidiOut for BulkOut {
 }
 
 fn main() {
-    if env::args().nth(1).as_deref() == Some("reattach") {
-        reattach(LUMATONE);
-        reattach(YAMAHA);
-        return;
+    let mut filter = Filter::new();
+    match env::args().nth(1).as_deref() {
+        None | Some("alsa") => {
+            let (mut input, mut output) = alsa::open();
+            if let Err(e) = block_on(lumatone_bridge_core::run(&mut input, &mut output, &mut filter)) {
+                eprintln!("bridge stopped: {e:?}");
+            }
+        }
+        Some("usb") => usb(&mut filter),
+        Some("reattach") => {
+            reattach(LUMATONE);
+            reattach(YAMAHA);
+        }
+        Some(other) => {
+            eprintln!("unknown mode {other:?}; expected alsa, usb, or reattach");
+            exit(2)
+        }
     }
+}
 
+fn usb(filter: &mut Filter) {
     let lumatone = open(LUMATONE);
     let yamaha = open(YAMAHA);
     let mut input = BulkIn(
@@ -131,8 +153,7 @@ fn main() {
     );
 
     eprintln!("bridging; Ctrl-C to stop, then `reattach` to give the devices back to ALSA");
-    let mut filter = Filter::new();
-    match block_on(lumatone_bridge_core::run(&mut input, &mut output, &mut filter)) {
+    match block_on(lumatone_bridge_core::run(&mut input, &mut output, filter)) {
         Ok(()) => {}
         Err(e) => eprintln!("bridge stopped: {e:?}"),
     }
