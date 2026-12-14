@@ -43,7 +43,7 @@ pub async fn run<I: MidiIn, O: MidiOut>(
     filter: &mut filter::Filter,
 ) -> Result<(), BridgeError<I::Error, O::Error>> {
     let mut buf = [0u8; MAX_TRANSFER];
-    let mut out = [0u8; MAX_TRANSFER];
+    let mut out = [0u8; 2 * MAX_TRANSFER];
     loop {
         let n = input.read(&mut buf).await.map_err(BridgeError::In)?;
         let m = filter.process(&buf[..n], &mut out);
