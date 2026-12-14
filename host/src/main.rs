@@ -65,6 +65,15 @@ fn reattach(name: &str) {
     }
 }
 
+/// Print raw packets to stderr when `LOG_MIDI` is set.
+fn log(dir: &str, data: &[u8]) {
+    if env::var_os("LOG_MIDI").is_some() {
+        for p in data.chunks_exact(4) {
+            eprintln!("{dir} {:02x?}", p);
+        }
+    }
+}
+
 struct BulkIn(nusb::Endpoint<Bulk, In>);
 
 impl MidiIn for BulkIn {
@@ -80,6 +89,7 @@ impl MidiIn for BulkIn {
         let Completion { buffer, actual_len, status } = self.0.next_complete().await;
         status?;
         buf[..actual_len].copy_from_slice(&buffer[..actual_len]);
+        log("in ", &buf[..actual_len]);
         self.0.submit(buffer);
         Ok(actual_len)
     }
@@ -90,6 +100,7 @@ struct BulkOut(nusb::Endpoint<Bulk, Out>);
 impl MidiOut for BulkOut {
     type Error = TransferError;
     async fn write(&mut self, data: &[u8]) -> Result<(), TransferError> {
+        log("out", data);
         let mut b = self.0.allocate(data.len());
         b.extend_from_slice(data);
         self.0.submit(b);
