@@ -1,0 +1,9 @@
+[package]
+name = "lumatone-bridge-host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+lumatone-bridge-core = { path = "../core" }
+nusb = "0.2.9"
+futures-lite = "2.7.0"
