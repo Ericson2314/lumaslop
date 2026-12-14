@@ -1,24 +1,281 @@
-//! Stage 1: blink the on-board LED to prove the build and flash pipeline.
+//! Lumatone → Yamaha bridge on an RP2040, as USB host behind a hub.
+//!
+//! The Pico's USB port runs in host mode (via `cotton-usb-host`); both
+//! instruments hang off a hub. MIDI goes through the same filter as the
+//! desktop runner (`lumatone-bridge-core`).
+//!
+//! LED: slow blink = waiting for devices, fast blink = one of the two
+//! connected, solid = bridging.
 
 #![no_std]
 #![no_main]
 
-use defmt::info;
+use core::pin::pin;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use cotton_usb_host::host::rp2040::{Rp2040HostController, UsbShared, UsbStatics};
+use cotton_usb_host::host_controller::{TransferType, UsbError};
+use cotton_usb_host::usb_bus::{BulkIn, BulkOut, DeviceEvent, HubState, UnconfiguredDevice, UsbBus};
+use cotton_usb_host::wire::{ConfigurationDescriptor, DescriptorVisitor, EndpointDescriptor, InterfaceDescriptor};
+use defmt::{info, warn};
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_rp::gpio::{Level, Output};
 use embassy_time::Timer;
+use futures::StreamExt;
+use lumatone_bridge_core::{BridgeError, MidiIn, MidiOut, descriptor, filter::Filter};
 use {defmt_rtt as _, panic_probe as _};
 
-#[embassy_executor::main]
-async fn main(_spawner: Spawner) {
-    let p = embassy_rp::init(Default::default());
-    // Plain Pico: LED on GPIO25. (A Pico W's LED is behind the wifi chip.)
-    let mut led = Output::new(p.PIN_25, Level::Low);
+const YAMAHA_VID: u16 = 0x0499;
+
+type Bus = UsbBus<Rp2040HostController>;
+
+static USB_SHARED: UsbShared = UsbShared::new();
+/// `UsbStatics` holds the pipe pool, which uses `Cell`s and so isn't `Sync`.
+/// It's only used from the single executor thread (the interrupt handler
+/// only touches `UsbShared`), so sharing it as a static is sound.
+struct Statics(UsbStatics);
+unsafe impl Sync for Statics {}
+static USB_STATICS: Statics = Statics(UsbStatics::new());
+
+#[unsafe(no_mangle)]
+extern "C" fn USBCTRL_IRQ() {
+    USB_SHARED.on_irq();
+}
+
+// LED modes.
+const WAITING: u8 = 0;
+const HALF: u8 = 1;
+const BRIDGING: u8 = 2;
+static LED_MODE: AtomicU8 = AtomicU8::new(WAITING);
+
+#[embassy_executor::task]
+async fn led_task(mut led: Output<'static>) {
     loop {
-        info!("blink");
-        led.set_high();
-        Timer::after_millis(200).await;
-        led.set_low();
-        Timer::after_millis(800).await;
+        match LED_MODE.load(Ordering::Relaxed) {
+            BRIDGING => {
+                led.set_high();
+                Timer::after_millis(50).await;
+            }
+            mode => {
+                let ms = if mode == HALF { 100 } else { 500 };
+                led.toggle();
+                Timer::after_millis(ms).await;
+            }
+        }
+    }
+}
+
+/// Rebuilds the raw configuration descriptor from cotton's parsed
+/// callbacks, so the core's `find_midi` (shared with the desktop runner)
+/// can do the matching.
+struct RawConfig {
+    buf: [u8; 1024],
+    len: usize,
+}
+
+impl RawConfig {
+    fn push(&mut self, bytes: &[u8]) {
+        if let Some(dst) = self.buf.get_mut(self.len..self.len + bytes.len()) {
+            dst.copy_from_slice(bytes);
+            // cotton hands over the standard-length prefix, so make bLength
+            // match what was actually stored.
+            dst[0] = bytes.len() as u8;
+            self.len += bytes.len();
+        }
+    }
+}
+
+impl DescriptorVisitor for RawConfig {
+    fn on_configuration(&mut self, c: &ConfigurationDescriptor) {
+        self.push(&[
+            9, 2, c.wTotalLength[0], c.wTotalLength[1], c.bNumInterfaces,
+            c.bConfigurationValue, c.iConfiguration, c.bmAttributes, c.bMaxPower,
+        ]);
+    }
+    fn on_interface(&mut self, i: &InterfaceDescriptor) {
+        self.push(&[
+            9, 4, i.bInterfaceNumber, i.bAlternateSetting, i.bNumEndpoints,
+            i.bInterfaceClass, i.bInterfaceSubClass, i.bInterfaceProtocol, i.iInterface,
+        ]);
+    }
+    fn on_endpoint(&mut self, e: &EndpointDescriptor) {
+        self.push(&[
+            7, 5, e.bEndpointAddress, e.bmAttributes, e.wMaxPacketSize[0],
+            e.wMaxPacketSize[1], e.bInterval,
+        ]);
+    }
+    fn on_other(&mut self, d: &[u8]) {
+        self.push(d);
+    }
+}
+
+struct In<'a> {
+    bus: &'a Bus,
+    ep: &'a BulkIn,
+}
+
+impl MidiIn for In<'_> {
+    type Error = UsbError;
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, UsbError> {
+        // Full speed: bulk packets are at most 64 bytes.
+        self.bus.bulk_in_transfer(self.ep, &mut buf[..64], TransferType::VariableSize).await
+    }
+}
+
+struct Out<'a> {
+    bus: &'a Bus,
+    ep: &'a BulkOut,
+}
+
+impl MidiOut for Out<'_> {
+    type Error = UsbError;
+    async fn write(&mut self, data: &[u8]) -> Result<(), UsbError> {
+        for chunk in data.chunks(64) {
+            self.bus.bulk_out_transfer(self.ep, chunk, TransferType::VariableSize).await?;
+        }
+        Ok(())
+    }
+}
+
+struct Lumatone {
+    address: u8,
+    ep: BulkIn,
+}
+
+struct Yamaha {
+    address: u8,
+    ep: BulkOut,
+}
+
+#[derive(Default)]
+struct Devices {
+    lumatone: Option<Lumatone>,
+    yamaha: Option<Yamaha>,
+}
+
+impl Devices {
+    fn update_led(&self) {
+        let mode = match (&self.lumatone, &self.yamaha) {
+            (Some(_), Some(_)) => BRIDGING,
+            (None, None) => WAITING,
+            _ => HALF,
+        };
+        LED_MODE.store(mode, Ordering::Relaxed);
+    }
+}
+
+async fn handle(bus: &Bus, devices: &mut Devices, filter: &mut Filter, event: DeviceEvent) {
+    match event {
+        DeviceEvent::Connect(device, info) => {
+            info!("connect: {:04x}:{:04x} at {}", info.vid, info.pid, device.address());
+            if let Err(e) = connect(bus, devices, device, info.vid).await {
+                warn!("setup failed: {}", e);
+            }
+        }
+        DeviceEvent::Disconnect(gone) => {
+            if devices.lumatone.as_ref().is_some_and(|d| gone.contains(d.address)) {
+                info!("Lumatone gone");
+                devices.lumatone = None;
+                // Don't leave notes hanging on the Yamaha.
+                if let Some(y) = &devices.yamaha {
+                    let mut out = Out { bus, ep: &y.ep };
+                    let mut offs = [0u8; 4 * 128];
+                    let mut n = 0;
+                    filter.release_all(|p| {
+                        offs[n..n + 4].copy_from_slice(&p);
+                        n += 4;
+                    });
+                    let _ = out.write(&offs[..n]).await;
+                }
+            }
+            if devices.yamaha.as_ref().is_some_and(|d| gone.contains(d.address)) {
+                info!("Yamaha gone");
+                devices.yamaha = None;
+                *filter = Filter::new();
+            }
+        }
+        DeviceEvent::EnumerationError(hub, port, e) => warn!("enumeration error on hub {} port {}: {}", hub, port, e),
+        _ => {}
+    }
+    devices.update_led();
+}
+
+async fn connect(bus: &Bus, devices: &mut Devices, device: UnconfiguredDevice, vid: u16) -> Result<(), UsbError> {
+    let mut raw = RawConfig { buf: [0; 1024], len: 0 };
+    bus.get_configuration(&device, &mut raw).await?;
+    let Some(midi) = descriptor::find_midi(&raw.buf[..raw.len]) else {
+        info!("not a MIDI device; ignoring");
+        return Ok(());
+    };
+    let is_yamaha = vid == YAMAHA_VID;
+    if (is_yamaha && devices.yamaha.is_some()) || (!is_yamaha && devices.lumatone.is_some()) {
+        info!("already have one of these; ignoring");
+        return Ok(());
+    }
+    let address = device.address();
+    let configuration = raw.buf[5];
+    let mut device = bus.configure(device, configuration).await?;
+    if is_yamaha {
+        let ep = midi.ep_out.ok_or(UsbError::NoSuchEndpoint)?;
+        devices.yamaha = Some(Yamaha { address, ep: device.open_out_endpoint(ep & 0x0F)? });
+        info!("Yamaha ready (OUT {:02x})", ep);
+    } else {
+        let ep = midi.ep_in.ok_or(UsbError::NoSuchEndpoint)?;
+        devices.lumatone = Some(Lumatone { address, ep: device.open_in_endpoint(ep & 0x0F)? });
+        info!("Lumatone ready (IN {:02x})", ep);
+    }
+    Ok(())
+}
+
+#[embassy_executor::main]
+async fn main(spawner: Spawner) {
+    let p = embassy_rp::init(Default::default());
+    spawner.spawn(led_task(Output::new(p.PIN_25, Level::Low)).unwrap());
+
+    // embassy-rp has set up the clocks (including the 48 MHz USB clock);
+    // the USB controller itself is cotton's. Nothing else uses these.
+    let pac = unsafe { rp2040_pac::Peripherals::steal() };
+    let mut resets = pac.RESETS;
+    let driver = Rp2040HostController::new(
+        &mut resets,
+        pac.USBCTRL_REGS,
+        pac.USBCTRL_DPRAM,
+        &USB_SHARED,
+        &USB_STATICS.0,
+    );
+    let bus = UsbBus::new(driver);
+    let hub_state = HubState::default();
+    let mut events = pin!(bus.device_events(&hub_state, |ms| Timer::after_millis(ms as u64)));
+
+    let mut devices = Devices::default();
+    let mut filter = Filter::new();
+    info!("waiting for devices");
+
+    loop {
+        let event = match (&devices.lumatone, &devices.yamaha) {
+            (Some(l), Some(y)) => {
+                let mut input = In { bus: &bus, ep: &l.ep };
+                let mut output = Out { bus: &bus, ep: &y.ep };
+                let bridge = lumatone_bridge_core::run(&mut input, &mut output, &mut filter);
+                match select(bridge, events.next()).await {
+                    Either::First(Err(e)) => {
+                        match e {
+                            BridgeError::In(e) => warn!("Lumatone transfer failed: {}", e),
+                            BridgeError::Out(e) => warn!("Yamaha transfer failed: {}", e),
+                        }
+                        // Wait for the disconnect that likely caused it.
+                        events.next().await
+                    }
+                    Either::First(Ok(())) => continue,
+                    Either::Second(event) => event,
+                }
+            }
+            _ => events.next().await,
+        };
+        match event {
+            Some(event) => handle(&bus, &mut devices, &mut filter, event).await,
+            None => Timer::after_millis(100).await,
+        }
     }
 }

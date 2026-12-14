@@ -93,7 +93,16 @@ To restore them: `lumatone-colors.py restore preset1-original-colors.json`, then
 
 ## Firmware (RP2040)
 
-Stage 1: blinks the on-board LED (GPIO25; plain Pico, not Pico W).
+The Pico's USB port runs as host (via `cotton-usb-host`) with a hub; plug both
+instruments into the hub. The Yamaha is recognised by vendor ID `0499`; any other
+USB MIDI device is taken as the Lumatone. MIDI goes through the same core filter
+as the desktop runner.
+
+LED: slow blink = waiting for devices, fast blink = one connected, solid = bridging.
+
+`cotton-usb-host` comes from a branch on a fork (via `[patch.crates-io]`): 0.3.0
+with configuration descriptors up to 1024 bytes, since the Lumatone's is over 256.
+(Not a submodule: this repo is SHA-256 and git can't yet mix in SHA-1 submodules.)
 
 ```
 cd firmware
