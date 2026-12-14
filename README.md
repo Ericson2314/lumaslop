@@ -43,7 +43,8 @@ The same `no_std` core runs in three modes:
 | Raw USB | `cargo run -p lumatone-bridge-host -- usb` | device access (udev rule below) |
 | RP2040 | `firmware/` (in progress) | Pico with USB host + hub |
 
-Run inside `nix develop`. Set `LOG_MIDI=1` to print the packets.
+Run inside `nix develop path:.` (plain `nix develop` can't read this repo yet:
+it is SHA-256, which Nix's libgit2 doesn't support). Set `LOG_MIDI=1` to print the packets.
 Don't also have a direct `aconnect` running, or notes double up.
 
 After `usb` mode, run `lumatone-bridge-host reattach` to give the devices back to ALSA.
@@ -65,7 +66,7 @@ Reads each key's note number back from the Lumatone (SysEx `GET_NOTE_CONFIG`, `0
 then sets key colors (`SET_KEY_COLOUR`, `0x01`):
 tan for white-key notes, orange for black-key notes.
 Argument is brightness, default 0.25.
-Run inside `nix develop`: `python3 lumatone-night.py 0.25`.
+Run inside `nix develop path:.`: `python3 lumatone-night.py 0.25`.
 
 Changes are live only (no `SAVE_PROGRAM`); switching presets restores the original colors.
 
@@ -89,3 +90,19 @@ Preset slot numbering is 0-based: the "1" button is slot `0` (confirmed on the d
 
 Original preset 1 colors (white/blue) are backed up in `preset1-original-colors.json`.
 To restore them: `lumatone-colors.py restore preset1-original-colors.json`, then `lumatone-colors.py save 0`.
+
+## Firmware (RP2040)
+
+Stage 1: blinks the on-board LED (GPIO25; plain Pico, not Pico W).
+
+```
+cd firmware
+cargo build --release
+elf2uf2-rs target/thumbv6m-none-eabi/release/lumatone-bridge target/lumatone-bridge.uf2
+```
+
+Hold BOOTSEL while plugging in the Pico, then copy the `.uf2` to the `RPI-RP2` drive.
+With a second Pico running `debugprobe`, `cargo run --release` flashes over SWD and shows `defmt` logs.
+
+`-Tlink-rp.x` in `.cargo/config.toml` is essential: it places embassy-rp's boot2 at
+the start of flash. Without it the boot ROM falls back to BOOTSEL and nothing runs.
