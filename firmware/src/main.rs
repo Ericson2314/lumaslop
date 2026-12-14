@@ -4,8 +4,12 @@
 //! instruments hang off a hub. MIDI goes through the same filter as the
 //! desktop runner (`lumatone-bridge-core`).
 //!
-//! LED: slow blink = waiting for devices, fast blink = one of the two
-//! connected, solid = bridging.
+//! LED: solid = bridging; fast blink = one of the two set up. Otherwise it
+//! blinks a code (N short blinks, then a pause) for the last thing seen:
+//!   1 nothing yet       2 hub connected       3 device connected
+//!   4 enumeration error 5 device setup failed 6 device isn't MIDI
+//!   7 timed out reading the configuration descriptor
+//!   8 timed out configuring (SET_CONFIGURATION, or re-reading descriptors)
 
 #![no_std]
 #![no_main]
@@ -21,7 +25,7 @@ use defmt::{info, warn};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_rp::gpio::{Level, Output};
-use embassy_time::Timer;
+use embassy_time::{Duration, Timer, with_timeout};
 use futures::StreamExt;
 use lumatone_bridge_core::{BridgeError, MidiIn, MidiOut, descriptor, filter::Filter};
 use {defmt_rtt as _, panic_probe as _};
@@ -43,11 +47,30 @@ extern "C" fn USBCTRL_IRQ() {
     USB_SHARED.on_irq();
 }
 
-// LED modes.
-const WAITING: u8 = 0;
+// LED modes, overriding the diagnostic code below.
+const NONE: u8 = 0;
 const HALF: u8 = 1;
 const BRIDGING: u8 = 2;
-static LED_MODE: AtomicU8 = AtomicU8::new(WAITING);
+static LED_MODE: AtomicU8 = AtomicU8::new(NONE);
+
+// Diagnostic codes: the last notable thing seen, blinked out when no
+// device is set up yet (no debug probe to read logs from).
+const SEEN_NOTHING: u8 = 1;
+const SEEN_HUB: u8 = 2;
+const SEEN_DEVICE: u8 = 3;
+const SEEN_ENUMERATION_ERROR: u8 = 4;
+const SEEN_SETUP_FAILED: u8 = 5;
+const SEEN_NOT_MIDI: u8 = 6;
+const SEEN_TIMEOUT_DESCRIPTORS: u8 = 7;
+const SEEN_TIMEOUT_CONFIGURE: u8 = 8;
+
+/// Generous: these are a few control transfers each.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+static LAST_SEEN: AtomicU8 = AtomicU8::new(SEEN_NOTHING);
+
+fn seen(code: u8) {
+    LAST_SEEN.store(code, Ordering::Relaxed);
+}
 
 #[embassy_executor::task]
 async fn led_task(mut led: Output<'static>) {
@@ -57,10 +80,18 @@ async fn led_task(mut led: Output<'static>) {
                 led.set_high();
                 Timer::after_millis(50).await;
             }
-            mode => {
-                let ms = if mode == HALF { 100 } else { 500 };
+            HALF => {
                 led.toggle();
-                Timer::after_millis(ms).await;
+                Timer::after_millis(100).await;
+            }
+            _ => {
+                for _ in 0..LAST_SEEN.load(Ordering::Relaxed) {
+                    led.set_high();
+                    Timer::after_millis(200).await;
+                    led.set_low();
+                    Timer::after_millis(300).await;
+                }
+                Timer::after_millis(1500).await;
             }
         }
     }
@@ -158,7 +189,7 @@ impl Devices {
     fn update_led(&self) {
         let mode = match (&self.lumatone, &self.yamaha) {
             (Some(_), Some(_)) => BRIDGING,
-            (None, None) => WAITING,
+            (None, None) => NONE,
             _ => HALF,
         };
         LED_MODE.store(mode, Ordering::Relaxed);
@@ -169,9 +200,15 @@ async fn handle(bus: &Bus, devices: &mut Devices, filter: &mut Filter, event: De
     match event {
         DeviceEvent::Connect(device, info) => {
             info!("connect: {:04x}:{:04x} at {}", info.vid, info.pid, device.address());
+            seen(SEEN_DEVICE);
             if let Err(e) = connect(bus, devices, device, info.vid).await {
                 warn!("setup failed: {}", e);
+                seen(SEEN_SETUP_FAILED);
             }
+        }
+        DeviceEvent::HubConnect(_) => {
+            info!("hub connected");
+            seen(SEEN_HUB);
         }
         DeviceEvent::Disconnect(gone) => {
             if devices.lumatone.as_ref().is_some_and(|d| gone.contains(d.address)) {
@@ -195,7 +232,10 @@ async fn handle(bus: &Bus, devices: &mut Devices, filter: &mut Filter, event: De
                 *filter = Filter::new();
             }
         }
-        DeviceEvent::EnumerationError(hub, port, e) => warn!("enumeration error on hub {} port {}: {}", hub, port, e),
+        DeviceEvent::EnumerationError(hub, port, e) => {
+            warn!("enumeration error on hub {} port {}: {}", hub, port, e);
+            seen(SEEN_ENUMERATION_ERROR);
+        }
         _ => {}
     }
     devices.update_led();
@@ -203,9 +243,15 @@ async fn handle(bus: &Bus, devices: &mut Devices, filter: &mut Filter, event: De
 
 async fn connect(bus: &Bus, devices: &mut Devices, device: UnconfiguredDevice, vid: u16) -> Result<(), UsbError> {
     let mut raw = RawConfig { buf: [0; 1024], len: 0 };
-    bus.get_configuration(&device, &mut raw).await?;
+    let Ok(result) = with_timeout(SETUP_TIMEOUT, bus.get_configuration(&device, &mut raw)).await else {
+        warn!("timed out reading configuration descriptor");
+        seen(SEEN_TIMEOUT_DESCRIPTORS);
+        return Ok(());
+    };
+    result?;
     let Some(midi) = descriptor::find_midi(&raw.buf[..raw.len]) else {
         info!("not a MIDI device; ignoring");
+        seen(SEEN_NOT_MIDI);
         return Ok(());
     };
     let is_yamaha = vid == YAMAHA_VID;
@@ -215,7 +261,12 @@ async fn connect(bus: &Bus, devices: &mut Devices, device: UnconfiguredDevice, v
     }
     let address = device.address();
     let configuration = raw.buf[5];
-    let mut device = bus.configure(device, configuration).await?;
+    let Ok(result) = with_timeout(SETUP_TIMEOUT, bus.configure(device, configuration)).await else {
+        warn!("timed out configuring");
+        seen(SEEN_TIMEOUT_CONFIGURE);
+        return Ok(());
+    };
+    let mut device = result?;
     if is_yamaha {
         let ep = midi.ep_out.ok_or(UsbError::NoSuchEndpoint)?;
         devices.yamaha = Some(Yamaha { address, ep: device.open_out_endpoint(ep & 0x0F)? });
