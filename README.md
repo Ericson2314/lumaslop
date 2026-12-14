@@ -17,30 +17,47 @@ Note numbers don't overlap between boards, so merging to one channel is collisio
 
 Synths listening only on channel 1 play only one board — that was the "only some keys work" problem.
 
-## `lumatone-filter.py` — Lumatone → Yamaha
+## Bridge — Lumatone → Yamaha (Rust)
 
 Problems with a direct `aconnect` from Lumatone to Yamaha:
 
 - the Yamaha choked with more than 1–2 held notes, probably from the flood of polyphonic aftertouch;
 - velocity was too high.
 
-The filter:
+The bridge (`core/src/filter.rs`):
 
 - drops aftertouch, SysEx, etc.;
 - passes CCs (sustain) and pitch bend through;
 - merges all channels to channel 1, ref-counting note-offs per note;
+- re-strikes a note pressed again while held (note-off, then note-on):
+  the Yamaha releases only one voice per note-off, so stacking two
+  note-ons for one note left a voice stuck;
 - applies a gamma curve to velocity: `out = 127 * (in/127) ** gamma`.
-  Gamma > 1 softens; default 1.8.
+  Gamma > 1 softens; default 1.8. Set at build time with `VELOCITY_GAMMA`.
 
-Run:
+The same `no_std` core runs in three modes:
 
-```
-nix --extra-experimental-features 'nix-command flakes' shell --impure \
-  --expr 'with (builtins.getFlake "nixpkgs").legacyPackages.${builtins.currentSystem}; python3.withPackages (p: [p.python-rtmidi])' \
-  -c python3 lumatone-filter.py 1.8
-```
+| Mode | How | Needs |
+|---|---|---|
+| ALSA (default) | `cargo run -p lumatone-bridge-host` | nothing; devices stay shared |
+| Raw USB | `cargo run -p lumatone-bridge-host -- usb` | device access (udev rule below) |
+| RP2040 | `firmware/` (in progress) | Pico with USB host + hub |
 
+Run inside `nix develop`. Set `LOG_MIDI=1` to print the packets.
 Don't also have a direct `aconnect` running, or notes double up.
+
+After `usb` mode, run `lumatone-bridge-host reattach` to give the devices back to ALSA.
+It USB-resets them: `snd-usb-audio` owns MIDI through the audio control interface
+and drops the whole card when MIDI is detached, so re-attaching only the MIDI interface isn't enough.
+
+udev rule for `usb` mode (temporarily in `/run/udev/rules.d/`, or in `services.udev.extraRules`):
+
+```
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", ATTRS{product}=="Lumatone", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0499", ATTRS{idProduct}=="1718", TAG+="uaccess"
+```
+
+The Lumatone's `1d6b:0104` is a generic Linux gadget ID, hence the product match.
 
 ## `lumatone-night.py` — dim warm piano colors
 
@@ -48,7 +65,7 @@ Reads each key's note number back from the Lumatone (SysEx `GET_NOTE_CONFIG`, `0
 then sets key colors (`SET_KEY_COLOUR`, `0x01`):
 tan for white-key notes, orange for black-key notes.
 Argument is brightness, default 0.25.
-Run it the same way as the filter.
+Run inside `nix develop`: `python3 lumatone-night.py 0.25`.
 
 Changes are live only (no `SAVE_PROGRAM`); switching presets restores the original colors.
 
